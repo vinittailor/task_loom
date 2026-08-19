@@ -18,7 +18,7 @@ class AgentRemoteDataSourceImpl implements AgentRemoteDataSource {
   final Dio dio;
 
   static const String primaryModel = 'gemini-flash-lite-latest';
-  static const String fallbackModel = 'gemini-2.5-flash-lite';
+  static const String fallbackModel = 'gemini-3.5-flash-lite';
 
   AgentRemoteDataSourceImpl({required this.dio});
 
@@ -129,6 +129,7 @@ class AgentRemoteDataSourceImpl implements AgentRemoteDataSource {
         );
       }
 
+      debugPrint('[AgentRemoteDataSource] DioException [$statusCode] raw body: ${e.response?.data}');
       debugPrint('[AgentRemoteDataSource] DioException [$statusCode]: $parsedMsg');
       throw ServerException(message: parsedMsg, statusCode: statusCode);
     } catch (e) {

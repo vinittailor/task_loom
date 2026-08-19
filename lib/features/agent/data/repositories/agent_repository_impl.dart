@@ -8,6 +8,7 @@ import '../../domain/entities/agent_step.dart';
 import '../../domain/entities/agent_update.dart';
 import '../../domain/entities/pending_confirmation.dart';
 import '../../domain/repositories/agent_repository.dart';
+import '../datasources/add_days_tool.dart';
 import '../datasources/agent_remote_data_source.dart';
 import '../datasources/calculator_tool.dart';
 import '../datasources/calendar_conflict_tool.dart';
@@ -36,6 +37,7 @@ class AgentRepositoryImpl implements AgentRepository {
     return '''
 You are TaskLoom AI Agent.
 Current device local date and time: ${now.toIso8601String()} (Timezone: $tzString).
+When asked for date offset calculations or date math (e.g. '10 days from today', '15 days after date X', or finding future/past dates), ALWAYS use the 'addDaysToDate' tool instead of manually computing dates with the 'calculate' tool.
 When asked to set or create a reminder, event, or schedule, always check for calendar conflicts first using checkCalendarConflicts before proposing to create a reminder. If a conflict exists at the requested time, observe the existing event details and suggest an alternative available time before creating the reminder.
 ''';
   }
@@ -51,6 +53,7 @@ When asked to set or create a reminder, event, or schedule, always check for cal
     try {
       final tools = [
         DateTimeTool.declaration,
+        AddDaysTool.declaration,
         CalculatorTool.declaration,
         ReminderTool.declaration,
         SearchNotesTool.declaration,
@@ -67,7 +70,7 @@ When asked to set or create a reminder, event, or schedule, always check for cal
       ];
 
       final List<AgentStep> steps = [];
-      const maxIterations = 5;
+      const maxIterations = 8;
       int iterations = 0;
       String activeModelName = AgentRemoteDataSourceImpl.primaryModel;
       final systemInstruction = _buildDynamicSystemInstruction();
@@ -83,49 +86,54 @@ When asked to set or create a reminder, event, or schedule, always check for cal
           modelName: activeModelName,
         );
 
-        // Cache active model choice for remaining iterations in this request stream
+        final modelResponse = result.model;
         activeModelName = result.usedModel;
-        final response = result.model;
 
-        if (response.hasFunctionCall) {
-          final toolName = response.functionCallName ?? 'unknown_tool';
-          final args = response.functionCallArgs ?? {};
+        if (modelResponse.hasFunctionCall) {
+          final rawToolName = modelResponse.functionCallName ?? '';
+          final toolName = rawToolName.contains(':') ? rawToolName.split(':').last : rawToolName;
+          final args = modelResponse.functionCallArgs ?? {};
 
           Map<String, dynamic> responseContent = {};
           String stepSummary = '';
 
           if (toolName == ReminderTool.name) {
-            debugPrint('[AgentRepositoryImpl] Tool "$toolName" requested (isSensitive: true). Arguments: $args');
-
-            final title = args['title'] as String? ?? 'Reminder';
+            final title = args['title'] as String? ?? 'Untitled Reminder';
             final dateTime = args['dateTime'] as String? ?? '';
             final notes = args['notes'] as String?;
 
             final pending = PendingConfirmation(
               toolName: toolName,
               args: args,
-              description: "Create a reminder: '$title' on $dateTime",
+              description: 'Create reminder "$title" scheduled for $dateTime',
             );
 
+            debugPrint('[AgentRepositoryImpl] Tool "$toolName" requested (isSensitive: true). Arguments: $args');
             debugPrint('[AgentRepositoryImpl] Emitting AgentPendingConfirmationUpdate. Pausing loop for user approval...');
+
             yield Right(AgentPendingConfirmationUpdate(pending));
 
-            final approved = await confirmSensitiveAction(pending);
-            debugPrint('[AgentRepositoryImpl] User response received -> ${approved ? "APPROVED" : "DECLINED"}');
+            final isApproved = await confirmSensitiveAction(pending);
 
-            if (approved) {
+            if (isApproved) {
+              debugPrint('[AgentRepositoryImpl] User response received -> APPROVED');
               debugPrint('[AgentRepositoryImpl] User approved sensitive action. Executing ReminderTool.execute()...');
-              yield Right(AgentToolCallingUpdate(toolName));
-              final result = await ReminderTool.execute(
+
+              final toolResult = await ReminderTool.execute(
                 title: title,
                 dateTime: dateTime,
                 notes: notes,
               );
-              responseContent = {'result': result, 'status': 'success'};
-              stepSummary = 'User approved. Reminder created: "$title"';
+
+              responseContent = {
+                'result': toolResult,
+                'status': 'executed',
+              };
+              stepSummary = 'Scheduled reminder "$title" for $dateTime';
             } else {
+              debugPrint('[AgentRepositoryImpl] User response received -> DECLINED');
               debugPrint('[AgentRepositoryImpl] User declined sensitive action. Skipping tool execution and sending decline turn to Gemini...');
-              yield Right(AgentToolCallingUpdate(toolName));
+
               responseContent = {
                 'result': 'User declined this action.',
                 'status': 'declined',
@@ -143,6 +151,17 @@ When asked to set or create a reminder, event, or schedule, always check for cal
             );
             responseContent = {'result': conflictResult};
             stepSummary = 'Checked calendar conflicts for $dateTime';
+          } else if (toolName == AddDaysTool.name) {
+            debugPrint('[AgentRepositoryImpl] Tool "$toolName" requested (isSensitive: false). Arguments: $args');
+            yield Right(AgentToolCallingUpdate(toolName));
+            final days = (args['days'] as num?)?.toInt() ?? 0;
+            final baseDate = args['baseDate'] as String?;
+            final addDaysResult = AddDaysTool.execute(
+              days: days,
+              baseDate: baseDate,
+            );
+            responseContent = {'result': addDaysResult};
+            stepSummary = 'Calculated $days days offset from "$baseDate"';
           } else if (toolName == SearchNotesTool.name) {
             debugPrint('[AgentRepositoryImpl] Tool "$toolName" requested (isSensitive: false). Arguments: $args');
             yield Right(AgentToolCallingUpdate(toolName));
@@ -169,60 +188,60 @@ When asked to set or create a reminder, event, or schedule, always check for cal
           } else {
             debugPrint('[AgentRepositoryImpl] Tool "$toolName" requested (unknown). Arguments: $args');
             yield Right(AgentToolCallingUpdate(toolName));
-            responseContent = {'result': 'Tool executed.'};
-            stepSummary = 'Tool "$toolName" executed';
+            responseContent = {'result': 'Unknown tool called'};
+            stepSummary = 'Executed tool: $toolName';
           }
 
           steps.add(AgentStep(toolName: toolName, resultSummary: stepSummary));
 
+          // Append exact model functionCall part from Gemini
+          final fcPart = modelResponse.functionCallPart;
           contents.add({
             'role': 'model',
             'parts': [
-              response.functionCallPart ??
-                  {
-                    'functionCall': {
-                      'name': toolName,
-                      'args': args,
-                    }
-                  }
+              fcPart ?? {
+                'functionCall': {
+                  'name': rawToolName,
+                  'args': args,
+                }
+              }
             ],
           });
 
+          // Append function response turn with role 'user' matching rawToolName
           contents.add({
             'role': 'user',
             'parts': [
               {
                 'functionResponse': {
-                  'name': toolName,
+                  'name': rawToolName,
                   'response': responseContent,
                 }
               }
             ],
           });
-        } else {
-          final text = response.textAnswer ??
-              'Agent finished execution without text output.';
+        } else if (modelResponse.textAnswer != null) {
+          final text = modelResponse.textAnswer!;
           debugPrint('[AgentRepositoryImpl] Final answer reached after $iterations iteration(s). Total steps: ${steps.length}');
-          yield Right(AgentAnswerUpdate(AgentAnswer(text: text, steps: steps)));
+
+          final answer = AgentAnswer(text: text, steps: steps);
+          yield Right(AgentAnswerUpdate(answer));
+          return;
+        } else {
+          yield Left(const ServerFailure(message: 'Empty response from Gemini API'));
           return;
         }
       }
 
-      debugPrint('[AgentRepositoryImpl] ERROR: Exceeded maximum allowed iterations (5).');
-      yield const Left(
-        ServerFailure(
-          message: 'Agent exceeded maximum allowed tool call iterations (5).',
-        ),
-      );
-    } on PermissionException catch (e) {
-      debugPrint('[AgentRepositoryImpl] PermissionFailure caught: ${e.message}');
-      yield Left(PermissionFailure(e.message));
+      yield Left(const ServerFailure(
+        message: 'Agent exceeded maximum allowed tool call iterations (8).',
+      ));
     } on ServerException catch (e) {
       debugPrint('[AgentRepositoryImpl] ServerFailure caught: ${e.message}');
-      yield Left(ServerFailure(message: e.message, statusCode: e.statusCode));
+      yield Left(ServerFailure(message: e.message));
     } catch (e) {
       debugPrint('[AgentRepositoryImpl] Unexpected error caught: ${e.toString()}');
-      yield Left(ServerFailure(message: e.toString()));
+      yield Left(ServerFailure(message: 'Unexpected error: ${e.toString()}'));
     }
   }
 }

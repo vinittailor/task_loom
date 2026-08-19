@@ -12,9 +12,9 @@ class NotesRemoteDataSourceImpl implements NotesRemoteDataSource {
 
   /// Ordered list of candidate embedding models for fallback handling.
   static const List<String> _candidateModels = [
+    'gemini-embedding-001',
     'gemini-embedding-2',
     'text-embedding-004',
-    'embedding-001',
   ];
 
   NotesRemoteDataSourceImpl({required this.dio});
@@ -34,7 +34,6 @@ class NotesRemoteDataSourceImpl implements NotesRemoteDataSource {
         final response = await dio.post(
           '/v1beta/models/$modelName:embedContent',
           data: {
-            'model': 'models/$modelName',
             'content': {
               'parts': [
                 {'text': text}
